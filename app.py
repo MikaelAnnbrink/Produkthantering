@@ -52,9 +52,7 @@ def load_products():
         .select(
             "id, article_number, name, stock_quantity, reorder_point, "
             "seasonal_demand_v48_v3, is_ordered, order_date, "
-            "expected_delivery_date, suppliers(name), "
-            "orderer:users!products_orderer_id_fkey(full_name), "
-            "backup_orderer:users!products_backup_orderer_id_fkey(full_name)"
+            "expected_delivery_date, suppliers(name)"
         )
         .eq("is_active", True)
         .order("article_number")
@@ -89,9 +87,7 @@ products["beräknad_brist_v48_v3"] = products.apply(get_shortage, axis=1)
 products["leverantör"] = products["suppliers"].apply(
     lambda x: x["name"] if isinstance(x, dict) else ""
 )
-products["beställare"] = products["orderer"].apply(
-    lambda x: x["full_name"] if isinstance(x, dict) else ""
-)
+products["beställare"] = ""
 
 col1, col2, col3 = st.columns([3, 1, 1])
 
