@@ -1,70 +1,58 @@
-import os
-import streamlit as st
+from datetime import datetime, timezone
+
 import pandas as pd
-from supabase import create_client, Client
+import streamlit as st
+from supabase import create_client
 
-st.set_page_config(
-    page_title="Lager & Beställning",
-    page_icon="📦",
-    layout="wide"
-)
-
-TURQUOISE = "#14B8A6"
-DARK_TURQUOISE = "#0B6E6E"
-TEXT = "#0F172A"
-BACKGROUND = "#F7FBFA"
-
-st.markdown(
-    f"""
-    <style>
-      .stApp {{ background-color: {BACKGROUND}; color: {TEXT}; }}
-      h1, h2, h3 {{ color: {DARK_TURQUOISE}; }}
-      .stButton > button {{
-        background-color: {DARK_TURQUOISE};
-        color: white;
-        border-radius: 8px;
-        border: none;
-      }}
-      .status-ok {{ color: #16A34A; font-weight: 600; }}
-      .status-order {{ color: #F59E0B; font-weight: 600; }}
-      .status-out {{ color: #DC2626; font-weight: 600; }}
-      .status-ordered {{ color: {DARK_TURQUOISE}; font-weight: 600; }}
-    </style>
-    """,
-    unsafe_allow_html=True
-)
-
-@st.cache_resource
-def get_client() -> Client:
-    url = st.secrets["supabase"]["url"]
-    key = st.secrets["supabase"]["anon_key"]
-    return create_client(url, key)
-
-supabase = get_client()
+st.set_page_config(page_title="Lager & Beställning", page_icon="📦", layout="wide")
 
 st.title("📦 Lager & Beställning")
 st.caption("Intern produkt- och beställningsöversikt")
 
-@st.cache_data(ttl=30)
-def load_products():
+
+def show_error(where, e):
+    st.error(f"Fel vid: {where}")
+    st.code(
+        f"Typ: {type(e).__name__}\n"
+        f"Meddelande: {getattr(e, 'message', None) or str(e)}\n"
+        f"Kod: {getattr(e, 'code', None)}\n"
+        f"Detaljer: {getattr(e, 'details', None)}\n"
+        f"Tips: {getattr(e, 'hint', None)}"
+    )
+    st.stop()
+
+
+try:
+    url = st.secrets["supabase"]["url"]
+    key = st.secrets["supabase"]["anon_key"]
+except Exception as e:
+    show_error("läsa Secrets", e)
+
+try:
+    supabase = create_client(url, key)
+except Exception as e:
+    show_error("skapa Supabase-anslutning", e)
+
+try:
     response = (
         supabase.table("products")
         .select(
             "id, article_number, name, stock_quantity, reorder_point, "
-            "seasonal_demand_v48_v3, is_ordered, order_date, "
-            "expected_delivery_date, suppliers(name)"
+            "seasonal_demand_v48_v3, is_ordered, suppliers(name)"
         )
         .eq("is_active", True)
         .order("article_number")
         .execute()
     )
-    return pd.DataFrame(response.data)
+except Exception as e:
+    show_error("hämta produkter", e)
 
-products = load_products()
+products = pd.DataFrame(response.data)
 
 if products.empty:
-    st.info("Inga produkter har lagts till ännu.")
+    st.info("Anslutningen fungerar, men det finns inga produkter ännu.")
     st.stop()
+
 
 def get_status(row):
     if row["is_ordered"]:
@@ -75,157 +63,83 @@ def get_status(row):
         return "Beställ snart"
     return "OK"
 
-def get_shortage(row):
-    shortage = (
-        row["seasonal_demand_v48_v3"]
-        - row["stock_quantity"]
-    )
-    return max(shortage, 0)
 
-products["status"] = products.apply(get_status, axis=1)
-products["beräknad_brist_v48_v3"] = products.apply(get_shortage, axis=1)
-products["leverantör"] = products["suppliers"].apply(
+products["Status"] = products.apply(get_status, axis=1)
+products["Leverantör"] = products["suppliers"].apply(
     lambda x: x["name"] if isinstance(x, dict) else ""
 )
-products["beställare"] = ""
+products["Brist v48–v3"] = (
+    products["seasonal_demand_v48_v3"] - products["stock_quantity"]
+).clip(lower=0)
 
-col1, col2, col3 = st.columns([3, 1, 1])
+c1, c2, c3 = st.columns(3)
+c1.metric("Produkter", len(products))
+c2.metric("Behöver beställas", int((products["Status"] == "Beställ snart").sum()))
+c3.metric("Beställda", int((products["Status"] == "Beställd").sum()))
 
-with col1:
-    search = st.text_input(
-        "Sök",
-        placeholder="Artikelnummer, produktnamn eller leverantör"
-    )
-
-with col2:
-    status_filter = st.selectbox(
-        "Status",
-        ["Alla", "OK", "Beställ snart", "Beställd", "Slut"]
-    )
-
-with col3:
-    supplier_filter = st.selectbox(
-        "Leverantör",
-        ["Alla"] + sorted(products["leverantör"].dropna().unique().tolist())
-    )
-
-filtered = products.copy()
-
+search = st.text_input("Sök", placeholder="Artikelnummer, produkt eller leverantör")
+view = products
 if search:
     mask = (
-        filtered["article_number"].str.contains(search, case=False, na=False)
-        | filtered["name"].str.contains(search, case=False, na=False)
-        | filtered["leverantör"].str.contains(search, case=False, na=False)
+        products["article_number"].str.contains(search, case=False, na=False)
+        | products["name"].str.contains(search, case=False, na=False)
+        | products["Leverantör"].str.contains(search, case=False, na=False)
     )
-    filtered = filtered[mask]
-
-if status_filter != "Alla":
-    filtered = filtered[filtered["status"] == status_filter]
-
-if supplier_filter != "Alla":
-    filtered = filtered[filtered["leverantör"] == supplier_filter]
-
-st.metric("Produkter", len(products))
-st.metric("Behöver beställas", len(products[products["status"] == "Beställ snart"]))
-st.metric("Beställda", len(products[products["status"] == "Beställd"]))
+    view = products[mask]
 
 st.dataframe(
-    filtered[
+    view[
         [
-            "article_number",
-            "name",
-            "leverantör",
-            "stock_quantity",
-            "reorder_point",
-            "status",
-            "beräknad_brist_v48_v3",
-            "beställare",
-            "is_ordered"
+            "article_number", "name", "Leverantör", "stock_quantity",
+            "reorder_point", "Status", "Brist v48–v3", "is_ordered",
         ]
     ].rename(
         columns={
             "article_number": "Artikelnummer",
             "name": "Produkt",
-            "leverantör": "Leverantör",
             "stock_quantity": "Lager",
             "reorder_point": "Beställningspunkt",
-            "status": "Status",
-            "beräknad_brist_v48_v3": "Brist v48–v3",
-            "beställare": "Beställare",
-            "is_ordered": "Beställt"
+            "is_ordered": "Beställt",
         }
     ),
     use_container_width=True,
     hide_index=True,
-    column_config={
-        "Beställt": st.column_config.CheckboxColumn(
-            "Beställt",
-            disabled=True
-        )
-    }
 )
 
 st.divider()
 st.subheader("Uppdatera lagersaldo")
 
-product_options = (
-    filtered["article_number"] + " — " + filtered["name"]
-).tolist()
+options = (view["article_number"] + " — " + view["name"]).tolist()
+if options:
+    chosen = st.selectbox("Välj produkt", options)
+    row = view[view["article_number"] == chosen.split(" — ")[0]].iloc[0]
+    old = int(row["stock_quantity"])
 
-selected_product = st.selectbox(
-    "Välj produkt",
-    product_options
-)
-
-if selected_product:
-    selected_id = selected_product.split(" — ")[0]
-    product = products[products["article_number"] == selected_id].iloc[0]
-
-    col_a, col_b, col_c = st.columns(3)
-
-    with col_a:
-        st.metric("Nuvarande lager", product["stock_quantity"])
-
-    with col_b:
-        new_quantity = st.number_input(
-            "Nytt lagersaldo",
-            min_value=0,
-            value=int(product["stock_quantity"]),
-            step=1
-        )
-
-    with col_c:
-        reason = st.selectbox(
-            "Orsak",
-            ["Inventering", "Mottaget", "Justering", "Kasserat", "Annat"]
-        )
-
+    a, b, c = st.columns(3)
+    a.metric("Nuvarande lager", old)
+    new = b.number_input("Nytt lagersaldo", min_value=0, value=old, step=1)
+    reason = c.selectbox(
+        "Orsak", ["Inventering", "Mottaget", "Justering", "Kasserat", "Annat"]
+    )
     comment = st.text_input("Kommentar", placeholder="Valfritt")
 
     if st.button("Spara lagerändring"):
-        previous = int(product["stock_quantity"])
-        change = int(new_quantity) - previous
-
-        supabase.table("products").update(
-            {
-                "stock_quantity": int(new_quantity),
-                "updated_at": "now()"
-            }
-        ).eq("id", product["id"]).execute()
-
-        supabase.table("stock_history").insert(
-            {
-                "product_id": product["id"],
-                "previous_quantity": previous,
-                "new_quantity": int(new_quantity),
-                "change_quantity": change,
-                "reason": reason,
-                "comment": comment
-            }
-        ).execute()
-
-        st.success(
-            f"Lager uppdaterat: {previous} → {new_quantity}"
-        )
-        st.cache_data.clear()
-        st.rerun()  
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            supabase.table("products").update(
+                {"stock_quantity": int(new), "updated_at": now}
+            ).eq("id", row["id"]).execute()
+            supabase.table("stock_history").insert(
+                {
+                    "product_id": row["id"],
+                    "previous_quantity": old,
+                    "new_quantity": int(new),
+                    "change_quantity": int(new) - old,
+                    "reason": reason,
+                    "comment": comment,
+                }
+            ).execute()
+            st.success(f"Lager uppdaterat: {old} → {int(new)}")
+            st.rerun()
+        except Exception as e:
+            show_error("spara lagerändring", e)    
