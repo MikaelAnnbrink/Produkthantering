@@ -13,6 +13,8 @@ from supabase import create_client
 st.set_page_config(page_title="Lager & Beställning", page_icon="📦", layout="wide")
 st.title("📦 Lager & Beställning")
 
+NONE = "(ingen)"
+
 
 def show_error(where, e):
     st.error(f"Fel vid: {where}")
@@ -26,27 +28,44 @@ def show_error(where, e):
     st.stop()
 
 
+def py(v):
+    return v.item() if hasattr(v, "item") else v
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
 try:
     supabase = create_client(
         st.secrets["supabase"]["url"], st.secrets["supabase"]["anon_key"]
     )
-    response = (
+    sup_rows = supabase.table("suppliers").select("id, name").order("name").execute().data
+    prod_rows = (
         supabase.table("products")
-        .select(
-            "id, article_number, name, stock_quantity, reorder_point, "
-            "seasonal_demand_v48_v3, is_ordered, suppliers(name)"
-        )
+        .select("id, article_number, name, supplier_id, stock_quantity, "
+                "reorder_point, seasonal_demand_v48_v3, is_ordered")
         .eq("is_active", True)
         .order("article_number")
         .execute()
+        .data
     )
 except Exception as e:
-    show_error("hämta produkter", e)
+    show_error("hämta data", e)
 
-products = pd.DataFrame(response.data)
-if products.empty:
-    st.info("Anslutningen fungerar, men det finns inga produkter ännu.")
-    st.stop()
+suppliers = pd.DataFrame(sup_rows, columns=["id", "name"])
+id_to_name = {py(r["id"]): r["name"] for r in sup_rows}
+name_to_id = {v: k for k, v in id_to_name.items()}
+sup_options = [NONE] + list(id_to_name.values())
+
+products = pd.DataFrame(
+    prod_rows,
+    columns=["id", "article_number", "name", "supplier_id", "stock_quantity",
+             "reorder_point", "seasonal_demand_v48_v3", "is_ordered"],
+)
+products["Leverantör"] = products["supplier_id"].apply(
+    lambda x: id_to_name.get(py(x), NONE) if pd.notna(x) else NONE
+)
 
 
 def get_status(r):
@@ -59,144 +78,242 @@ def get_status(r):
     return "OK"
 
 
-products["Status"] = products.apply(get_status, axis=1)
-products["Leverantör"] = products["suppliers"].apply(
-    lambda x: x["name"] if isinstance(x, dict) else ""
-)
+if not products.empty:
+    products["Status"] = products.apply(get_status, axis=1)
 
-tab1, tab2, tab3, tab4 = st.tabs(
-    ["Översikt", "Redigera", "Inventeringslista", "Inställningar"]
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    ["Översikt", "Produkter", "Leverantörer", "Inventeringslista", "Inställningar"]
 )
 
 with tab1:
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Produkter", len(products))
-    c2.metric("Behöver beställas", int((products["Status"] == "Beställ snart").sum()))
-    c3.metric("Beställda", int((products["Status"] == "Beställd").sum()))
-    search = st.text_input("Sök", placeholder="Artikelnummer, produkt eller leverantör")
-    view = products
-    if search:
-        mask = (
-            products["article_number"].str.contains(search, case=False, na=False)
-            | products["name"].str.contains(search, case=False, na=False)
-            | products["Leverantör"].str.contains(search, case=False, na=False)
+    if products.empty:
+        st.info("Inga produkter ännu. Lägg till den första under fliken Produkter.")
+    else:
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Produkter", len(products))
+        c2.metric("Behöver beställas", int((products["Status"] == "Beställ snart").sum()))
+        c3.metric("Beställda", int((products["Status"] == "Beställd").sum()))
+        search = st.text_input("Sök", placeholder="Artikelnummer, produkt eller leverantör")
+        view = products
+        if search:
+            mask = (
+                products["article_number"].str.contains(search, case=False, na=False)
+                | products["name"].str.contains(search, case=False, na=False)
+                | products["Leverantör"].str.contains(search, case=False, na=False)
+            )
+            view = products[mask]
+        st.dataframe(
+            view[["article_number", "name", "Leverantör", "stock_quantity",
+                  "reorder_point", "seasonal_demand_v48_v3", "Status"]].rename(
+                columns={
+                    "article_number": "Artikelnummer", "name": "Produkt",
+                    "stock_quantity": "Lager", "reorder_point": "Beställningspunkt",
+                    "seasonal_demand_v48_v3": "Behov v48–v3",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
         )
-        view = products[mask]
-    st.dataframe(
-        view[
-            ["article_number", "name", "Leverantör", "stock_quantity",
-             "reorder_point", "seasonal_demand_v48_v3", "Status"]
-        ].rename(
-            columns={
-                "article_number": "Artikelnummer",
-                "name": "Produkt",
-                "stock_quantity": "Lager",
-                "reorder_point": "Beställningspunkt",
-                "seasonal_demand_v48_v3": "Behov v48–v3",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
-    )
 
 with tab2:
-    st.write("Klicka i en cell för att ändra. Tryck sedan på **Spara ändringar**.")
-    cols = ["article_number", "name", "stock_quantity", "reorder_point",
-            "seasonal_demand_v48_v3", "is_ordered"]
-    base = products[["id"] + cols].set_index("id")
-    edited = st.data_editor(
-        base,
-        hide_index=True,
-        use_container_width=True,
-        column_config={
-            "article_number": st.column_config.TextColumn("Artikelnummer"),
-            "name": st.column_config.TextColumn("Produkt"),
-            "stock_quantity": st.column_config.NumberColumn("Lager", min_value=0, step=1),
-            "reorder_point": st.column_config.NumberColumn("Beställningspunkt", min_value=0, step=1),
-            "seasonal_demand_v48_v3": st.column_config.NumberColumn("Behov v48–v3", min_value=0, step=1),
-            "is_ordered": st.column_config.CheckboxColumn("Beställd"),
-        },
-        key="editor",
-    )
-    if st.button("Spara ändringar", type="primary"):
-        try:
-            n = 0
-            for pid in edited.index:
-                new, old = edited.loc[pid], base.loc[pid]
-                if new.equals(old):
-                    continue
-                payload = {
-                    "article_number": str(new["article_number"]),
-                    "name": str(new["name"]),
-                    "stock_quantity": int(new["stock_quantity"]),
-                    "reorder_point": int(new["reorder_point"]),
-                    "seasonal_demand_v48_v3": int(new["seasonal_demand_v48_v3"]),
-                    "is_ordered": bool(new["is_ordered"]),
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
-                supabase.table("products").update(payload).eq("id", pid).execute()
-                if int(new["stock_quantity"]) != int(old["stock_quantity"]):
-                    supabase.table("stock_history").insert(
-                        {
-                            "product_id": pid,
+    st.subheader("Ändra produkter")
+    if products.empty:
+        st.info("Inga produkter ännu.")
+    else:
+        st.write("Ändra direkt i tabellen. Kryssa i **Ta bort** för att arkivera en produkt. "
+                 "Tryck sedan på Spara.")
+        cols = ["article_number", "name", "Leverantör", "stock_quantity",
+                "reorder_point", "seasonal_demand_v48_v3", "is_ordered"]
+        base = products[["id"] + cols].set_index("id")
+        base["Ta bort"] = False
+        edited = st.data_editor(
+            base,
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "article_number": st.column_config.TextColumn("Artikelnummer"),
+                "name": st.column_config.TextColumn("Produkt"),
+                "Leverantör": st.column_config.SelectboxColumn("Leverantör", options=sup_options),
+                "stock_quantity": st.column_config.NumberColumn("Lager", min_value=0, step=1),
+                "reorder_point": st.column_config.NumberColumn("Beställningspunkt", min_value=0, step=1),
+                "seasonal_demand_v48_v3": st.column_config.NumberColumn("Behov v48–v3", min_value=0, step=1),
+                "is_ordered": st.column_config.CheckboxColumn("Beställd"),
+                "Ta bort": st.column_config.CheckboxColumn("Ta bort"),
+            },
+            key="prod_editor",
+        )
+        if st.button("Spara ändringar", type="primary", key="save_prod"):
+            try:
+                n = 0
+                for pid in edited.index:
+                    new, old = edited.loc[pid], base.loc[pid]
+                    if new.equals(old):
+                        continue
+                    key = py(pid)
+                    if bool(new["Ta bort"]):
+                        supabase.table("products").update(
+                            {"is_active": False, "updated_at": now()}
+                        ).eq("id", key).execute()
+                        n += 1
+                        continue
+                    payload = {
+                        "article_number": str(new["article_number"]),
+                        "name": str(new["name"]),
+                        "supplier_id": name_to_id.get(new["Leverantör"]),
+                        "stock_quantity": int(new["stock_quantity"]),
+                        "reorder_point": int(new["reorder_point"]),
+                        "seasonal_demand_v48_v3": int(new["seasonal_demand_v48_v3"]),
+                        "is_ordered": bool(new["is_ordered"]),
+                        "updated_at": now(),
+                    }
+                    supabase.table("products").update(payload).eq("id", key).execute()
+                    if int(new["stock_quantity"]) != int(old["stock_quantity"]):
+                        supabase.table("stock_history").insert({
+                            "product_id": key,
                             "previous_quantity": int(old["stock_quantity"]),
                             "new_quantity": int(new["stock_quantity"]),
                             "change_quantity": int(new["stock_quantity"]) - int(old["stock_quantity"]),
                             "reason": "Redigering",
                             "comment": "",
-                        }
-                    ).execute()
-                n += 1
-            st.success(f"{n} produkt(er) uppdaterade.")
-            if n:
-                st.rerun()
-        except Exception as e:
-            show_error("spara ändringar", e)
+                        }).execute()
+                    n += 1
+                st.success(f"{n} produkt(er) uppdaterade.")
+                if n:
+                    st.rerun()
+            except Exception as e:
+                show_error("spara produkter", e)
+
+    st.divider()
+    st.subheader("Lägg till ny produkt")
+    with st.form("new_product", clear_on_submit=True):
+        a, b = st.columns(2)
+        art = a.text_input("Artikelnummer")
+        nm = b.text_input("Produktnamn")
+        sup = a.selectbox("Leverantör", sup_options)
+        stock = b.number_input("Lagersaldo", min_value=0, value=0, step=1)
+        rp = a.number_input("Beställningspunkt", min_value=0, value=0, step=1)
+        dem = b.number_input("Behov v48–v3", min_value=0, value=0, step=1)
+        if st.form_submit_button("Lägg till produkt"):
+            if not art.strip() or not nm.strip():
+                st.warning("Artikelnummer och produktnamn måste fyllas i.")
+            else:
+                try:
+                    supabase.table("products").insert({
+                        "article_number": art.strip(),
+                        "name": nm.strip(),
+                        "supplier_id": name_to_id.get(sup),
+                        "stock_quantity": int(stock),
+                        "reorder_point": int(rp),
+                        "seasonal_demand_v48_v3": int(dem),
+                        "is_ordered": False,
+                        "is_active": True,
+                    }).execute()
+                    st.success(f"{art} tillagd.")
+                    st.rerun()
+                except Exception as e:
+                    show_error("lägga till produkt", e)
 
 with tab3:
-    st.write("Skapar en PDF att skriva ut och fylla i för hand vid inventering.")
-    sorted_p = products.sort_values("article_number")
+    st.subheader("Leverantörer")
+    if suppliers.empty:
+        st.info("Inga leverantörer ännu. Lägg till den första nedan.")
+    else:
+        sbase = suppliers.set_index("id")
+        sbase["Ta bort"] = False
+        sedit = st.data_editor(
+            sbase,
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "name": st.column_config.TextColumn("Leverantör"),
+                "Ta bort": st.column_config.CheckboxColumn("Ta bort"),
+            },
+            key="sup_editor",
+        )
+        if st.button("Spara leverantörer", type="primary"):
+            try:
+                n = 0
+                for sid in sedit.index:
+                    new, old = sedit.loc[sid], sbase.loc[sid]
+                    if new.equals(old):
+                        continue
+                    if bool(new["Ta bort"]):
+                        supabase.table("suppliers").delete().eq("id", py(sid)).execute()
+                    else:
+                        supabase.table("suppliers").update(
+                            {"name": str(new["name"]).strip()}
+                        ).eq("id", py(sid)).execute()
+                    n += 1
+                st.success(f"{n} leverantör(er) uppdaterade.")
+                if n:
+                    st.rerun()
+            except Exception as e:
+                msg = str(getattr(e, "message", e))
+                if "foreign key" in msg.lower() or getattr(e, "code", "") == "23503":
+                    st.error("Leverantören har produkter kopplade till sig. "
+                             "Byt först leverantör på de produkterna under fliken Produkter.")
+                else:
+                    show_error("spara leverantörer", e)
 
-    def make_pdf(df):
-        buf = io.BytesIO()
-        doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=12*mm, rightMargin=12*mm,
-                                topMargin=12*mm, bottomMargin=12*mm)
-        styles = getSampleStyleSheet()
-        story = [
-            Paragraph("Inventeringslista", styles["Title"]),
-            Paragraph(f"Utskriven {datetime.now().strftime('%Y-%m-%d %H:%M')}   "
-                      "Inventerad av: ____________________", styles["Normal"]),
-            Spacer(1, 6*mm),
-        ]
-        data = [["Art.nr", "Produkt", "Systemsaldo", "Räknat antal", "Anmärkning"]]
-        for _, r in df.iterrows():
-            data.append([
-                str(r["article_number"]),
-                Paragraph(str(r["name"]), styles["BodyText"]),
-                str(int(r["stock_quantity"])),
-                "",
-                "",
-            ])
-        t = Table(data, colWidths=[28*mm, 62*mm, 25*mm, 30*mm, 41*mm],
-                  rowHeights=[8*mm] + [10*mm] * (len(data) - 1), repeatRows=1)
-        t.setStyle(TableStyle([
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
-            ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("FONTSIZE", (0, 0), (-1, -1), 9),
-        ]))
-        story.append(t)
-        doc.build(story)
-        return buf.getvalue()
-
-    st.download_button(
-        "⬇️ Ladda ner inventeringslista (PDF)",
-        data=make_pdf(sorted_p),
-        file_name=f"inventering_{datetime.now().strftime('%Y-%m-%d')}.pdf",
-        mime="application/pdf",
-    )
+    st.divider()
+    with st.form("new_supplier", clear_on_submit=True):
+        sname = st.text_input("Ny leverantör")
+        if st.form_submit_button("Lägg till leverantör"):
+            if not sname.strip():
+                st.warning("Namn måste fyllas i.")
+            else:
+                try:
+                    supabase.table("suppliers").insert({"name": sname.strip()}).execute()
+                    st.success(f"{sname} tillagd.")
+                    st.rerun()
+                except Exception as e:
+                    show_error("lägga till leverantör", e)
 
 with tab4:
+    st.write("Skapar en PDF att skriva ut och fylla i för hand vid inventering.")
+    if products.empty:
+        st.info("Inga produkter att skriva ut.")
+    else:
+        def make_pdf(df):
+            buf = io.BytesIO()
+            doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=12*mm, rightMargin=12*mm,
+                                    topMargin=12*mm, bottomMargin=12*mm)
+            styles = getSampleStyleSheet()
+            story = [
+                Paragraph("Inventeringslista", styles["Title"]),
+                Paragraph(f"Utskriven {datetime.now().strftime('%Y-%m-%d %H:%M')}   "
+                          "Inventerad av: ____________________", styles["Normal"]),
+                Spacer(1, 6*mm),
+            ]
+            data = [["Art.nr", "Produkt", "Systemsaldo", "Räknat antal", "Anmärkning"]]
+            for _, r in df.iterrows():
+                data.append([str(r["article_number"]),
+                             Paragraph(str(r["name"]), styles["BodyText"]),
+                             str(int(r["stock_quantity"])), "", ""])
+            t = Table(data, colWidths=[28*mm, 62*mm, 25*mm, 30*mm, 41*mm],
+                      rowHeights=[8*mm] + [10*mm] * (len(data) - 1), repeatRows=1)
+            t.setStyle(TableStyle([
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ]))
+            story.append(t)
+            doc.build(story)
+            return buf.getvalue()
+
+        choice = st.selectbox("Leverantör", ["Alla"] + list(id_to_name.values()))
+        plist = products.sort_values("article_number")
+        if choice != "Alla":
+            plist = plist[plist["Leverantör"] == choice]
+        st.download_button(
+            "⬇️ Ladda ner inventeringslista (PDF)",
+            data=make_pdf(plist),
+            file_name=f"inventering_{datetime.now().strftime('%Y-%m-%d')}.pdf",
+            mime="application/pdf",
+        )
+
+with tab5:
     st.subheader("Mail vid beställningspunkt")
     try:
         res = supabase.table("app_settings").select("value").eq("key", "alert_email").execute()
@@ -207,10 +324,8 @@ with tab4:
                           placeholder="namn@foretag.se")
     if st.button("Spara mailadress"):
         try:
-            supabase.table("app_settings").upsert(
-                {"key": "alert_email", "value": email}
-            ).execute()
+            supabase.table("app_settings").upsert({"key": "alert_email", "value": email}).execute()
             st.success("Mailadressen är sparad.")
         except Exception as e:
             show_error("spara mailadress", e)
-    st.caption("Själva utskicket av mail kopplas in i nästa steg.")    
+    st.caption("Själva utskicket av mail kopplas in senare.")    
