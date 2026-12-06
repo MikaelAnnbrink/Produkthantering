@@ -14,6 +14,7 @@ st.set_page_config(page_title="Lager & Beställning", page_icon="📦", layout="
 st.title("📦 Lager & Beställning")
 
 NONE = "(ingen)"
+SUP_COLS = ["id", "name", "email", "website", "username", "password"]
 
 
 def show_error(where, e):
@@ -48,7 +49,11 @@ try:
         st.secrets["supabase"]["url"], st.secrets["supabase"]["anon_key"]
     )
     sup_rows = (
-        supabase.table("suppliers").select("id, name, email").order("name").execute().data
+        supabase.table("suppliers")
+        .select(", ".join(SUP_COLS))
+        .order("name")
+        .execute()
+        .data
     )
     prod_rows = (
         supabase.table("products")
@@ -64,7 +69,7 @@ try:
 except Exception as e:
     show_error("hämta data", e)
 
-suppliers = pd.DataFrame(sup_rows, columns=["id", "name", "email"])
+suppliers = pd.DataFrame(sup_rows, columns=SUP_COLS)
 id_to_name = {py(r["id"]): r["name"] for r in sup_rows}
 sup_email = {py(r["id"]): clean(r.get("email")) for r in sup_rows}
 name_to_id = {v: k for k, v in id_to_name.items()}
@@ -244,6 +249,8 @@ with tab2:
 
 with tab3:
     st.subheader("Leverantörer")
+    st.warning("Lösenord lagras i klartext och syns för alla med appens länk "
+               "tills inloggning finns. Skriv inte in riktiga lösenord ännu.")
     if suppliers.empty:
         st.info("Inga leverantörer ännu. Lägg till den första nedan.")
     else:
@@ -256,6 +263,9 @@ with tab3:
             column_config={
                 "name": st.column_config.TextColumn("Leverantör"),
                 "email": st.column_config.TextColumn("Mail vid beställning"),
+                "website": st.column_config.TextColumn("Hemsida"),
+                "username": st.column_config.TextColumn("Användarnamn"),
+                "password": st.column_config.TextColumn("Lösenord"),
                 "Ta bort": st.column_config.CheckboxColumn("Ta bort"),
             },
             key="sup_editor",
@@ -270,9 +280,13 @@ with tab3:
                     if bool(new["Ta bort"]):
                         supabase.table("suppliers").delete().eq("id", py(sid)).execute()
                     else:
-                        supabase.table("suppliers").update(
-                            {"name": str(new["name"]).strip(), "email": clean(new["email"])}
-                        ).eq("id", py(sid)).execute()
+                        supabase.table("suppliers").update({
+                            "name": str(new["name"]).strip(),
+                            "email": clean(new["email"]),
+                            "website": clean(new["website"]),
+                            "username": clean(new["username"]),
+                            "password": clean(new["password"]),
+                        }).eq("id", py(sid)).execute()
                     n += 1
                 st.success(f"{n} leverantör(er) uppdaterade.")
                 if n:
@@ -289,14 +303,21 @@ with tab3:
     with st.form("new_supplier", clear_on_submit=True):
         sname = st.text_input("Ny leverantör")
         smail = st.text_input("Mail vid beställning (valfritt)")
+        sweb = st.text_input("Hemsida (valfritt)")
+        suser = st.text_input("Användarnamn (valfritt)")
+        spass = st.text_input("Lösenord (valfritt)")
         if st.form_submit_button("Lägg till leverantör"):
             if not sname.strip():
                 st.warning("Namn måste fyllas i.")
             else:
                 try:
-                    supabase.table("suppliers").insert(
-                        {"name": sname.strip(), "email": clean(smail)}
-                    ).execute()
+                    supabase.table("suppliers").insert({
+                        "name": sname.strip(),
+                        "email": clean(smail),
+                        "website": clean(sweb),
+                        "username": clean(suser),
+                        "password": clean(spass),
+                    }).execute()
                     st.success(f"{sname} tillagd.")
                     st.rerun()
                 except Exception as e:
@@ -357,5 +378,4 @@ with tab5:
             st.success("Mailadressen är sparad.")
             st.rerun()
         except Exception as e:
-            show_error("spara mailadress", e)
-    st.caption("Själva utskicket av mail kopplas in senare.")    
+            show_error("spara mailadress", e)    
