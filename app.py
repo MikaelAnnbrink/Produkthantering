@@ -36,36 +36,59 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def clean(v):
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return None
+    v = str(v).strip()
+    return v or None
+
+
 try:
     supabase = create_client(
         st.secrets["supabase"]["url"], st.secrets["supabase"]["anon_key"]
     )
-    sup_rows = supabase.table("suppliers").select("id, name").order("name").execute().data
+    sup_rows = (
+        supabase.table("suppliers").select("id, name, email").order("name").execute().data
+    )
     prod_rows = (
         supabase.table("products")
         .select("id, article_number, name, supplier_id, stock_quantity, "
-                "reorder_point, seasonal_demand_v48_v3, is_ordered")
+                "reorder_point, seasonal_demand_v48_v3, is_ordered, alert_email")
         .eq("is_active", True)
         .order("article_number")
         .execute()
         .data
     )
+    gres = supabase.table("app_settings").select("value").eq("key", "alert_email").execute()
+    global_email = gres.data[0]["value"] if gres.data else ""
 except Exception as e:
     show_error("hämta data", e)
 
-suppliers = pd.DataFrame(sup_rows, columns=["id", "name"])
+suppliers = pd.DataFrame(sup_rows, columns=["id", "name", "email"])
 id_to_name = {py(r["id"]): r["name"] for r in sup_rows}
+sup_email = {py(r["id"]): clean(r.get("email")) for r in sup_rows}
 name_to_id = {v: k for k, v in id_to_name.items()}
 sup_options = [NONE] + list(id_to_name.values())
 
 products = pd.DataFrame(
     prod_rows,
     columns=["id", "article_number", "name", "supplier_id", "stock_quantity",
-             "reorder_point", "seasonal_demand_v48_v3", "is_ordered"],
+             "reorder_point", "seasonal_demand_v48_v3", "is_ordered", "alert_email"],
 )
 products["Leverantör"] = products["supplier_id"].apply(
     lambda x: id_to_name.get(py(x), NONE) if pd.notna(x) else NONE
 )
+
+
+def effective_email(r):
+    own = clean(r["alert_email"])
+    if own:
+        return own
+    if pd.notna(r["supplier_id"]):
+        s = sup_email.get(py(r["supplier_id"]))
+        if s:
+            return s
+    return clean(global_email) or ""
 
 
 def get_status(r):
@@ -80,6 +103,7 @@ def get_status(r):
 
 if not products.empty:
     products["Status"] = products.apply(get_status, axis=1)
+    products["Mailas till"] = products.apply(effective_email, axis=1)
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs(
     ["Översikt", "Produkter", "Leverantörer", "Inventeringslista", "Inställningar"]
@@ -104,7 +128,7 @@ with tab1:
             view = products[mask]
         st.dataframe(
             view[["article_number", "name", "Leverantör", "stock_quantity",
-                  "reorder_point", "seasonal_demand_v48_v3", "Status"]].rename(
+                  "reorder_point", "seasonal_demand_v48_v3", "Status", "Mailas till"]].rename(
                 columns={
                     "article_number": "Artikelnummer", "name": "Produkt",
                     "stock_quantity": "Lager", "reorder_point": "Beställningspunkt",
@@ -121,9 +145,10 @@ with tab2:
         st.info("Inga produkter ännu.")
     else:
         st.write("Ändra direkt i tabellen. Kryssa i **Ta bort** för att arkivera en produkt. "
+                 "Lämna mailfältet tomt för att använda leverantörens adress. "
                  "Tryck sedan på Spara.")
         cols = ["article_number", "name", "Leverantör", "stock_quantity",
-                "reorder_point", "seasonal_demand_v48_v3", "is_ordered"]
+                "reorder_point", "seasonal_demand_v48_v3", "is_ordered", "alert_email"]
         base = products[["id"] + cols].set_index("id")
         base["Ta bort"] = False
         edited = st.data_editor(
@@ -138,6 +163,7 @@ with tab2:
                 "reorder_point": st.column_config.NumberColumn("Beställningspunkt", min_value=0, step=1),
                 "seasonal_demand_v48_v3": st.column_config.NumberColumn("Behov v48–v3", min_value=0, step=1),
                 "is_ordered": st.column_config.CheckboxColumn("Beställd"),
+                "alert_email": st.column_config.TextColumn("Eget mail (valfritt)"),
                 "Ta bort": st.column_config.CheckboxColumn("Ta bort"),
             },
             key="prod_editor",
@@ -164,6 +190,7 @@ with tab2:
                         "reorder_point": int(new["reorder_point"]),
                         "seasonal_demand_v48_v3": int(new["seasonal_demand_v48_v3"]),
                         "is_ordered": bool(new["is_ordered"]),
+                        "alert_email": clean(new["alert_email"]),
                         "updated_at": now(),
                     }
                     supabase.table("products").update(payload).eq("id", key).execute()
@@ -193,6 +220,7 @@ with tab2:
         stock = b.number_input("Lagersaldo", min_value=0, value=0, step=1)
         rp = a.number_input("Beställningspunkt", min_value=0, value=0, step=1)
         dem = b.number_input("Behov v48–v3", min_value=0, value=0, step=1)
+        pmail = a.text_input("Eget mail (valfritt, annars leverantörens)")
         if st.form_submit_button("Lägg till produkt"):
             if not art.strip() or not nm.strip():
                 st.warning("Artikelnummer och produktnamn måste fyllas i.")
@@ -207,6 +235,7 @@ with tab2:
                         "seasonal_demand_v48_v3": int(dem),
                         "is_ordered": False,
                         "is_active": True,
+                        "alert_email": clean(pmail),
                     }).execute()
                     st.success(f"{art} tillagd.")
                     st.rerun()
@@ -226,6 +255,7 @@ with tab3:
             use_container_width=True,
             column_config={
                 "name": st.column_config.TextColumn("Leverantör"),
+                "email": st.column_config.TextColumn("Mail vid beställning"),
                 "Ta bort": st.column_config.CheckboxColumn("Ta bort"),
             },
             key="sup_editor",
@@ -241,7 +271,7 @@ with tab3:
                         supabase.table("suppliers").delete().eq("id", py(sid)).execute()
                     else:
                         supabase.table("suppliers").update(
-                            {"name": str(new["name"]).strip()}
+                            {"name": str(new["name"]).strip(), "email": clean(new["email"])}
                         ).eq("id", py(sid)).execute()
                     n += 1
                 st.success(f"{n} leverantör(er) uppdaterade.")
@@ -258,12 +288,15 @@ with tab3:
     st.divider()
     with st.form("new_supplier", clear_on_submit=True):
         sname = st.text_input("Ny leverantör")
+        smail = st.text_input("Mail vid beställning (valfritt)")
         if st.form_submit_button("Lägg till leverantör"):
             if not sname.strip():
                 st.warning("Namn måste fyllas i.")
             else:
                 try:
-                    supabase.table("suppliers").insert({"name": sname.strip()}).execute()
+                    supabase.table("suppliers").insert(
+                        {"name": sname.strip(), "email": clean(smail)}
+                    ).execute()
                     st.success(f"{sname} tillagd.")
                     st.rerun()
                 except Exception as e:
@@ -314,18 +347,15 @@ with tab4:
         )
 
 with tab5:
-    st.subheader("Mail vid beställningspunkt")
-    try:
-        res = supabase.table("app_settings").select("value").eq("key", "alert_email").execute()
-        current = res.data[0]["value"] if res.data else ""
-    except Exception as e:
-        show_error("läsa inställningar", e)
-    email = st.text_input("Skicka beställningsmail till", value=current,
+    st.subheader("Reservadress för beställningsmail")
+    st.caption("Används när varken produkten eller leverantören har någon egen adress.")
+    email = st.text_input("Global mailadress", value=global_email or "",
                           placeholder="namn@foretag.se")
     if st.button("Spara mailadress"):
         try:
             supabase.table("app_settings").upsert({"key": "alert_email", "value": email}).execute()
             st.success("Mailadressen är sparad.")
+            st.rerun()
         except Exception as e:
             show_error("spara mailadress", e)
     st.caption("Själva utskicket av mail kopplas in senare.")    
