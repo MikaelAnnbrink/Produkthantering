@@ -44,6 +44,13 @@ def clean(v):
     return v or None
 
 
+def norm_url(u):
+    u = clean(u)
+    if not u:
+        return None
+    return u if u.startswith(("http://", "https://")) else "https://" + u
+
+
 try:
     supabase = create_client(
         st.secrets["supabase"]["url"], st.secrets["supabase"]["anon_key"]
@@ -110,6 +117,41 @@ if not products.empty:
     products["Status"] = products.apply(get_status, axis=1)
     products["Mailas till"] = products.apply(effective_email, axis=1)
 
+
+def supplier_card(sid, key):
+    s = next((r for r in sup_rows if py(r["id"]) == py(sid)), None)
+    if s is None:
+        st.info("Produkten har ingen leverantör kopplad.")
+        return
+    with st.container(border=True):
+        st.markdown(f"### 🏭 {s['name']}")
+        c1, c2 = st.columns(2)
+        url = norm_url(s.get("website"))
+        if url:
+            c1.link_button("🌐 Öppna hemsida", url)
+            c1.caption(url)
+        else:
+            c1.write("Hemsida: –")
+        c1.write(f"Mail vid beställning: {clean(s.get('email')) or '–'}")
+        c2.write(f"Användarnamn: {clean(s.get('username')) or '–'}")
+        if c2.checkbox("Visa lösenord", key=f"pw_{key}"):
+            c2.code(clean(s.get("password")) or "–", language=None)
+        st.markdown("**Produkter från leverantören**")
+        lp = products[products["supplier_id"].apply(
+            lambda x: pd.notna(x) and py(x) == py(s["id"]))]
+        if lp.empty:
+            st.caption("Inga produkter kopplade.")
+        else:
+            st.dataframe(
+                lp[["article_number", "name", "stock_quantity", "reorder_point", "Status"]]
+                .rename(columns={"article_number": "Artikelnummer", "name": "Produkt",
+                                 "stock_quantity": "Lager",
+                                 "reorder_point": "Beställningspunkt"}),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+
 tab1, tab2, tab3, tab4, tab5 = st.tabs(
     ["Översikt", "Produkter", "Leverantörer", "Inventeringslista", "Inställningar"]
 )
@@ -131,7 +173,9 @@ with tab1:
                 | products["Leverantör"].str.contains(search, case=False, na=False)
             )
             view = products[mask]
-        st.dataframe(
+        view = view.reset_index(drop=True)
+        st.caption("Klicka på en rad (rutan till vänster) för att se leverantörens sida.")
+        event = st.dataframe(
             view[["article_number", "name", "Leverantör", "stock_quantity",
                   "reorder_point", "seasonal_demand_v48_v3", "Status", "Mailas till"]].rename(
                 columns={
@@ -142,7 +186,17 @@ with tab1:
             ),
             use_container_width=True,
             hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="overview_table",
         )
+        sel = event.selection.rows if event and event.selection else []
+        if sel and sel[0] < len(view):
+            chosen = view.iloc[sel[0]]
+            if pd.notna(chosen["supplier_id"]):
+                supplier_card(chosen["supplier_id"], "overview")
+            else:
+                st.info("Produkten har ingen leverantör kopplad.")
 
 with tab2:
     st.subheader("Ändra produkter")
@@ -215,6 +269,19 @@ with tab2:
             except Exception as e:
                 show_error("spara produkter", e)
 
+        st.divider()
+        st.subheader("Visa leverantörens sida")
+        pick = st.selectbox(
+            "Välj produkt",
+            (products["article_number"] + " — " + products["name"]).tolist(),
+            key="pick_prod",
+        )
+        prow = products[products["article_number"] == pick.split(" — ")[0]].iloc[0]
+        if pd.notna(prow["supplier_id"]):
+            supplier_card(prow["supplier_id"], "prodtab")
+        else:
+            st.info("Produkten har ingen leverantör kopplad.")
+
     st.divider()
     st.subheader("Lägg till ny produkt")
     with st.form("new_product", clear_on_submit=True):
@@ -254,6 +321,11 @@ with tab3:
     if suppliers.empty:
         st.info("Inga leverantörer ännu. Lägg till den första nedan.")
     else:
+        spick = st.selectbox("Visa leverantörens sida", list(id_to_name.values()),
+                             key="pick_sup")
+        supplier_card(name_to_id[spick], "suptab")
+        st.divider()
+        st.write("Ändra i tabellen och tryck på Spara.")
         sbase = suppliers.set_index("id")
         sbase["Ta bort"] = False
         sedit = st.data_editor(
@@ -356,7 +428,8 @@ with tab4:
             doc.build(story)
             return buf.getvalue()
 
-        choice = st.selectbox("Leverantör", ["Alla"] + list(id_to_name.values()))
+        choice = st.selectbox("Leverantör", ["Alla"] + list(id_to_name.values()),
+                              key="inv_sup")
         plist = products.sort_values("article_number")
         if choice != "Alla":
             plist = plist[plist["Leverantör"] == choice]
