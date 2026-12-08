@@ -269,19 +269,6 @@ with tab2:
             except Exception as e:
                 show_error("spara produkter", e)
 
-        st.divider()
-        st.subheader("Visa leverantörens sida")
-        pick = st.selectbox(
-            "Välj produkt",
-            (products["article_number"] + " — " + products["name"]).tolist(),
-            key="pick_prod",
-        )
-        prow = products[products["article_number"] == pick.split(" — ")[0]].iloc[0]
-        if pd.notna(prow["supplier_id"]):
-            supplier_card(prow["supplier_id"], "prodtab")
-        else:
-            st.info("Produkten har ingen leverantör kopplad.")
-
     st.divider()
     st.subheader("Lägg till ny produkt")
     with st.form("new_product", clear_on_submit=True):
@@ -314,6 +301,22 @@ with tab2:
                 except Exception as e:
                     show_error("lägga till produkt", e)
 
+    if not products.empty:
+        with st.expander("🏭 Visa leverantör för en produkt", expanded=False):
+            pick = st.selectbox(
+                "Produkt",
+                (products["article_number"] + " — " + products["name"]).tolist(),
+                index=None,
+                placeholder="Välj produkt…",
+                key="pick_prod",
+            )
+            if pick:
+                prow = products[products["article_number"] == pick.split(" — ")[0]].iloc[0]
+                if pd.notna(prow["supplier_id"]):
+                    supplier_card(prow["supplier_id"], "prodtab")
+                else:
+                    st.info("Produkten har ingen leverantör kopplad.")
+
 with tab3:
     st.subheader("Leverantörer")
     st.warning("Lösenord lagras i klartext och syns för alla med appens länk "
@@ -321,9 +324,15 @@ with tab3:
     if suppliers.empty:
         st.info("Inga leverantörer ännu. Lägg till den första nedan.")
     else:
-        spick = st.selectbox("Visa leverantörens sida", list(id_to_name.values()),
-                             key="pick_sup")
-        supplier_card(name_to_id[spick], "suptab")
+        spick = st.selectbox(
+            "Visa leverantörens sida",
+            list(id_to_name.values()),
+            index=None,
+            placeholder="Välj leverantör…",
+            key="pick_sup",
+        )
+        if spick:
+            supplier_card(name_to_id[spick], "suptab")
         st.divider()
         st.write("Ändra i tabellen och tryck på Spara.")
         sbase = suppliers.set_index("id")
