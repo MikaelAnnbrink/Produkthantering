@@ -1,5 +1,6 @@
 import io
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 import pandas as pd
 import streamlit as st
@@ -136,20 +137,68 @@ def supplier_card(sid, key):
         c2.write(f"Användarnamn: {clean(s.get('username')) or '–'}")
         if c2.checkbox("Visa lösenord", key=f"pw_{key}"):
             c2.code(clean(s.get("password")) or "–", language=None)
-        st.markdown("**Produkter från leverantören**")
+
+        st.markdown("**Att beställa**")
+        if products.empty:
+            st.caption("Inga produkter.")
+            return
         lp = products[products["supplier_id"].apply(
             lambda x: pd.notna(x) and py(x) == py(s["id"]))]
-        if lp.empty:
-            st.caption("Inga produkter kopplade.")
-        else:
-            st.dataframe(
-                lp[["article_number", "name", "stock_quantity", "reorder_point", "Status"]]
-                .rename(columns={"article_number": "Artikelnummer", "name": "Produkt",
-                                 "stock_quantity": "Lager",
-                                 "reorder_point": "Beställningspunkt"}),
-                use_container_width=True,
-                hide_index=True,
+        need = lp[lp["Status"].isin(["Beställ snart", "Slut"])].reset_index(drop=True)
+        done = int((lp["Status"] == "Beställd").sum())
+        if done:
+            st.caption(f"{done} produkt(er) är redan markerade som beställda.")
+        if need.empty:
+            st.success("Inget behöver beställas från den här leverantören just nu.")
+            return
+
+        ord_df = pd.DataFrame({
+            "Artikelnummer": need["article_number"],
+            "Produkt": need["name"],
+            "Lager": need["stock_quantity"],
+            "Beställningspunkt": need["reorder_point"],
+            "Antal att beställa": [
+                max(int(d) - int(l), int(rp) - int(l), 0)
+                for d, l, rp in zip(need["seasonal_demand_v48_v3"],
+                                    need["stock_quantity"], need["reorder_point"])
+            ],
+        })
+        st.caption("Förslag: det största av behov v48–v3 och beställningspunkt, "
+                   "minus lagersaldot. Ändra antalet vid behov.")
+        ed = st.data_editor(
+            ord_df,
+            hide_index=True,
+            use_container_width=True,
+            disabled=["Artikelnummer", "Produkt", "Lager", "Beställningspunkt"],
+            column_config={
+                "Antal att beställa": st.column_config.NumberColumn(min_value=0, step=1)
+            },
+            key=f"ord_{key}",
+        )
+        chosen = ed[ed["Antal att beställa"] > 0]
+        lines = [
+            f"{int(r['Antal att beställa'])} st  {r['Artikelnummer']}  {r['Produkt']}"
+            for _, r in chosen.iterrows()
+        ]
+        body = "Hej,\n\nVi vill beställa:\n\n" + "\n".join(lines) + "\n\nMvh"
+        st.code(body, language=None)
+        b1, b2 = st.columns(2)
+        if lines:
+            to = clean(s.get("email")) or ""
+            b1.link_button(
+                "✉️ Skapa mail",
+                f"mailto:{to}?subject={quote('Beställning')}&body={quote(body)}",
             )
+        if b2.button("✅ Markera som beställda", key=f"mark_{key}", disabled=not lines):
+            try:
+                for i in chosen.index:
+                    supabase.table("products").update(
+                        {"is_ordered": True, "updated_at": now()}
+                    ).eq("id", py(need.loc[i, "id"])).execute()
+                st.success(f"{len(chosen)} produkt(er) markerade som beställda.")
+                st.rerun()
+            except Exception as e:
+                show_error("markera som beställda", e)
 
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs(
@@ -192,17 +241,49 @@ with tab1:
         )
         sel = event.selection.rows if event and event.selection else []
         if sel and sel[0] < len(view):
-            chosen = view.iloc[sel[0]]
-            if pd.notna(chosen["supplier_id"]):
-                supplier_card(chosen["supplier_id"], "overview")
+            chosen_row = view.iloc[sel[0]]
+            if pd.notna(chosen_row["supplier_id"]):
+                supplier_card(chosen_row["supplier_id"], "overview")
             else:
                 st.info("Produkten har ingen leverantör kopplad.")
 
 with tab2:
-    st.subheader("Ändra produkter")
+    edit_mode = st.toggle("✏️ Redigeringsläge", value=False, key="edit_mode")
+
     if products.empty:
         st.info("Inga produkter ännu.")
+    elif not edit_mode:
+        st.caption("Klicka på en leverantör i tabellen för att öppna beställningsunderlaget. "
+                   "Slå på Redigeringsläge för att ändra produkter.")
+        disp = products.sort_values("article_number").reset_index(drop=True)
+        shown = disp[["article_number", "name", "Leverantör", "stock_quantity",
+                      "reorder_point", "Status"]].rename(
+            columns={
+                "article_number": "Artikelnummer", "name": "Produkt",
+                "stock_quantity": "Lager", "reorder_point": "Beställningspunkt",
+            }
+        )
+        ev = st.dataframe(
+            shown,
+            use_container_width=True,
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-cell",
+            key="prod_cell_table",
+        )
+        cells = []
+        if ev and ev.selection:
+            cells = getattr(ev.selection, "cells", None) or ev.selection.get("cells", [])
+        if cells:
+            r, c = cells[0][0], cells[0][1]
+            if c == "Leverantör" and r < len(disp):
+                row = disp.iloc[r]
+                if pd.notna(row["supplier_id"]):
+                    supplier_card(row["supplier_id"], "prodcell")
+                else:
+                    st.info("Produkten har ingen leverantör kopplad.")
     else:
+        st.subheader("Ändra produkter")
         st.write("Ändra direkt i tabellen. Kryssa i **Ta bort** för att arkivera en produkt. "
                  "Lämna mailfältet tomt för att använda leverantörens adress. "
                  "Tryck sedan på Spara.")
@@ -300,22 +381,6 @@ with tab2:
                     st.rerun()
                 except Exception as e:
                     show_error("lägga till produkt", e)
-
-    if not products.empty:
-        with st.expander("🏭 Visa leverantör för en produkt", expanded=False):
-            pick = st.selectbox(
-                "Produkt",
-                (products["article_number"] + " — " + products["name"]).tolist(),
-                index=None,
-                placeholder="Välj produkt…",
-                key="pick_prod",
-            )
-            if pick:
-                prow = products[products["article_number"] == pick.split(" — ")[0]].iloc[0]
-                if pd.notna(prow["supplier_id"]):
-                    supplier_card(prow["supplier_id"], "prodtab")
-                else:
-                    st.info("Produkten har ingen leverantör kopplad.")
 
 with tab3:
     st.subheader("Leverantörer")
