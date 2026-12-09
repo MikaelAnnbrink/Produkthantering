@@ -12,10 +12,34 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from supabase import create_client
 
 st.set_page_config(page_title="Lager & Beställning", page_icon="📦", layout="wide")
+
+st.markdown(
+    """
+    <style>
+    h1, h2, h3 { color: #0B6E78 !important; }
+    [data-testid="stMetric"] {
+        background: #FFFFFF;
+        border: 1px solid #9FD3D6;
+        border-left: 6px solid #0B8793;
+        border-radius: 10px;
+        padding: 12px 16px;
+    }
+    .stTabs [data-baseweb="tab-list"] { gap: 6px; }
+    .stTabs [aria-selected="true"] {
+        background: #CDE9EA;
+        border-radius: 8px 8px 0 0;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 st.title("📦 Lager & Beställning")
 
 NONE = "(ingen)"
 SUP_COLS = ["id", "name", "email", "website", "username", "password"]
+TEAL = colors.HexColor("#0B8793")
+TEAL_LIGHT = colors.HexColor("#E3F2F2")
 
 
 def show_error(where, e):
@@ -485,16 +509,30 @@ with tab4:
                           "Inventerad av: ____________________", styles["Normal"]),
                 Spacer(1, 6*mm),
             ]
-            data = [["Art.nr", "Produkt", "Systemsaldo", "Räknat antal", "Anmärkning"]]
+            data = [["Art.nr", "Produkt", "Leverantör", "Systemsaldo",
+                     "Räknat antal", "Anmärkning"]]
             for _, r in df.iterrows():
-                data.append([str(r["article_number"]),
-                             Paragraph(str(r["name"]), styles["BodyText"]),
-                             str(int(r["stock_quantity"])), "", ""])
-            t = Table(data, colWidths=[28*mm, 62*mm, 25*mm, 30*mm, 41*mm],
-                      rowHeights=[8*mm] + [10*mm] * (len(data) - 1), repeatRows=1)
+                sup_name = r["Leverantör"] if r["Leverantör"] != NONE else "–"
+                data.append([
+                    str(r["article_number"]),
+                    Paragraph(str(r["name"]), styles["BodyText"]),
+                    Paragraph(str(sup_name), styles["BodyText"]),
+                    str(int(r["stock_quantity"])),
+                    "",
+                    "",
+                ])
+            t = Table(
+                data,
+                colWidths=[24*mm, 48*mm, 32*mm, 24*mm, 28*mm, 30*mm],
+                rowHeights=[8*mm] + [10*mm] * (len(data) - 1),
+                repeatRows=1,
+            )
             t.setStyle(TableStyle([
                 ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
-                ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+                ("BACKGROUND", (0, 0), (-1, 0), TEAL),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, TEAL_LIGHT]),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("FONTSIZE", (0, 0), (-1, -1), 9),
             ]))
@@ -504,9 +542,10 @@ with tab4:
 
         choice = st.selectbox("Leverantör", ["Alla"] + list(id_to_name.values()),
                               key="inv_sup")
-        plist = products.sort_values("article_number")
-        if choice != "Alla":
-            plist = plist[plist["Leverantör"] == choice]
+        if choice == "Alla":
+            plist = products.sort_values(["Leverantör", "article_number"])
+        else:
+            plist = products[products["Leverantör"] == choice].sort_values("article_number")
         st.download_button(
             "⬇️ Ladda ner inventeringslista (PDF)",
             data=make_pdf(plist),
