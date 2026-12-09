@@ -276,7 +276,7 @@ def supplier_card(sid, key):
 
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs(
-    ["Översikt", "Produkter", "Leverantörer", "Inventeringslista", "Inställningar"]
+    ["Översikt", "Produkter", "Leverantörer", "Inventering", "Inställningar"]
 )
 
 with tab1:
@@ -582,64 +582,142 @@ with tab3:
                     show_error("lägga till leverantör", e)
 
 with tab4:
-    st.write("Skapar en PDF att skriva ut och fylla i för hand vid inventering.")
-    if products.empty:
-        st.info("Inga produkter att skriva ut.")
-    else:
-        def make_pdf(df):
-            buf = io.BytesIO()
-            doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=12*mm, rightMargin=12*mm,
-                                    topMargin=12*mm, bottomMargin=12*mm)
-            styles = getSampleStyleSheet()
-            story = [
-                Paragraph("Inventeringslista", styles["Title"]),
-                Paragraph(f"Utskriven {datetime.now(ZoneInfo('Europe/Stockholm')).strftime('%Y-%m-%d %H:%M')}   "
-                          "Inventerad av: ____________________", styles["Normal"]),
-                Spacer(1, 6*mm),
-            ]
-            data = [["Art.nr", "Produkt", "Leverantör", "Systemsaldo",
-                     "Räknat antal", "Anmärkning"]]
-            for _, r in df.iterrows():
-                sup_name = r["Leverantör"] if r["Leverantör"] != NONE else "–"
-                data.append([
-                    str(r["article_number"]),
-                    Paragraph(str(r["name"]), styles["BodyText"]),
-                    Paragraph(str(sup_name), styles["BodyText"]),
-                    str(int(r["stock_quantity"])),
-                    "",
-                    "",
-                ])
-            t = Table(
-                data,
-                colWidths=[24*mm, 48*mm, 32*mm, 24*mm, 28*mm, 30*mm],
-                rowHeights=[8*mm] + [10*mm] * (len(data) - 1),
-                repeatRows=1,
-            )
-            t.setStyle(TableStyle([
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
-                ("BACKGROUND", (0, 0), (-1, 0), TEAL),
-                ("TEXTCOLOR", (0, 0), (-1, 0), TEAL_DARK),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, TEAL_LIGHT]),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("FONTSIZE", (0, 0), (-1, -1), 9),
-            ]))
-            story.append(t)
-            doc.build(story)
-            return buf.getvalue()
+    st.subheader("Inventering")
 
-        choice = st.selectbox("Leverantör", ["Alla"] + list(id_to_name.values()),
+    msg = st.session_state.pop("inv_msg", None)
+    if msg:
+        changed, same, alerts = msg
+        st.success(f"Inventeringen är sparad: {changed} ändrade, {same} stämde med systemet.")
+        if alerts:
+            st.warning("Under beställningspunkten, mail skickas till:\n\n"
+                       + "\n".join(f"- {a}" for a in alerts))
+
+    if products.empty:
+        st.info("Inga produkter att inventera.")
+    else:
+        i1, i2 = st.columns(2)
+        choice = i1.selectbox("Leverantör", ["Alla"] + list(id_to_name.values()),
                               key="inv_sup")
+        by = i2.text_input("Inventerad av", key="inv_by", placeholder="Namn")
+
         if choice == "Alla":
             plist = products.sort_values(["Leverantör", "article_number"])
         else:
             plist = products[products["Leverantör"] == choice].sort_values("article_number")
-        st.download_button(
-            "⬇️ Ladda ner inventeringslista (PDF)",
-            data=make_pdf(plist),
-            file_name=f"inventering_{datetime.now().strftime('%Y-%m-%d')}.pdf",
-            mime="application/pdf",
+
+        ver = st.session_state.get("inv_ver", 0)
+        n_rows = len(plist)
+        inv = pd.DataFrame(
+            {
+                "Artikelnummer": plist["article_number"].values,
+                "Produkt": plist["name"].values,
+                "Leverantör": plist["Leverantör"].values,
+                "Systemsaldo": plist["stock_quantity"].values,
+                "Räknat antal": [float("nan")] * n_rows,
+                "Anmärkning": [""] * n_rows,
+            },
+            index=plist["id"].values,
         )
+        st.caption("Fyll i Räknat antal för de produkter du har räknat. Tomma rader ändras inte.")
+        ed = st.data_editor(
+            inv,
+            hide_index=True,
+            use_container_width=True,
+            disabled=["Artikelnummer", "Produkt", "Leverantör", "Systemsaldo"],
+            column_config={
+                "Räknat antal": st.column_config.NumberColumn(min_value=0, step=1),
+                "Anmärkning": st.column_config.TextColumn(),
+            },
+            key=f"inv_{choice}_{ver}",
+        )
+
+        if st.button("💾 Spara inventering", type="primary", key="save_inv"):
+            try:
+                changed, same, alerts = 0, 0, []
+                for pid in ed.index:
+                    cnt = ed.loc[pid, "Räknat antal"]
+                    if pd.isna(cnt):
+                        continue
+                    cnt = int(cnt)
+                    row = products[products["id"] == pid].iloc[0]
+                    old = int(row["stock_quantity"])
+                    if cnt == old:
+                        same += 1
+                        continue
+                    key = py(pid)
+                    supabase.table("products").update(
+                        {"stock_quantity": cnt, "updated_at": now()}
+                    ).eq("id", key).execute()
+                    note = clean(ed.loc[pid, "Anmärkning"]) or ""
+                    who = clean(by) or "Inventering"
+                    supabase.table("stock_history").insert({
+                        "product_id": key,
+                        "previous_quantity": old,
+                        "new_quantity": cnt,
+                        "change_quantity": cnt - old,
+                        "reason": "Inventering",
+                        "comment": f"{who}: {note}" if note else who,
+                    }).execute()
+                    changed += 1
+                    rp_ = int(row["reorder_point"])
+                    if cnt <= rp_ and old > rp_ and not row["is_ordered"]:
+                        to = row["Mailas till"] or "ingen mottagare inställd"
+                        alerts.append(f"{row['article_number']} {row['name']} → {to}")
+                st.session_state["inv_ver"] = ver + 1
+                st.session_state["inv_msg"] = (changed, same, alerts)
+                st.rerun()
+            except Exception as e:
+                show_error("spara inventering", e)
+
+        with st.expander("🖨️ Skriv ut som PDF (för papper)"):
+            def make_pdf(df):
+                buf = io.BytesIO()
+                doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=12*mm, rightMargin=12*mm,
+                                        topMargin=12*mm, bottomMargin=12*mm)
+                styles = getSampleStyleSheet()
+                story = [
+                    Paragraph("Inventeringslista", styles["Title"]),
+                    Paragraph(f"Utskriven {datetime.now(ZoneInfo('Europe/Stockholm')).strftime('%Y-%m-%d %H:%M')}   "
+                              "Inventerad av: ____________________", styles["Normal"]),
+                    Spacer(1, 6*mm),
+                ]
+                data = [["Art.nr", "Produkt", "Leverantör", "Systemsaldo",
+                         "Räknat antal", "Anmärkning"]]
+                for _, r in df.iterrows():
+                    sup_name = r["Leverantör"] if r["Leverantör"] != NONE else "–"
+                    data.append([
+                        str(r["article_number"]),
+                        Paragraph(str(r["name"]), styles["BodyText"]),
+                        Paragraph(str(sup_name), styles["BodyText"]),
+                        str(int(r["stock_quantity"])),
+                        "",
+                        "",
+                    ])
+                t = Table(
+                    data,
+                    colWidths=[24*mm, 48*mm, 32*mm, 24*mm, 28*mm, 30*mm],
+                    rowHeights=[8*mm] + [10*mm] * (len(data) - 1),
+                    repeatRows=1,
+                )
+                t.setStyle(TableStyle([
+                    ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
+                    ("BACKGROUND", (0, 0), (-1, 0), TEAL),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), TEAL_DARK),
+                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, TEAL_LIGHT]),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("FONTSIZE", (0, 0), (-1, -1), 9),
+                ]))
+                story.append(t)
+                doc.build(story)
+                return buf.getvalue()
+
+            st.download_button(
+                "⬇️ Ladda ner inventeringslista (PDF)",
+                data=make_pdf(plist),
+                file_name=f"inventering_{datetime.now().strftime('%Y-%m-%d')}.pdf",
+                mime="application/pdf",
+            )
 
 with tab5:
     st.subheader("Reservadress för beställningsmail")
