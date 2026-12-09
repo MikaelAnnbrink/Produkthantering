@@ -1,6 +1,7 @@
 import io
 from datetime import datetime, timezone
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -16,30 +17,47 @@ st.set_page_config(page_title="Lager & Beställning", page_icon="📦", layout="
 st.markdown(
     """
     <style>
-    h1, h2, h3 { color: #0B6E78 !important; }
+    .banner {
+        background: linear-gradient(90deg, #40E0D0 0%, #9AF0E6 100%);
+        border-radius: 14px;
+        padding: 18px 26px;
+        margin-bottom: 14px;
+        color: #0B3B38;
+    }
+    .banner h1 { margin: 0; padding: 0; color: #0B3B38 !important; font-size: 2rem; }
+    .banner p { margin: 4px 0 0 0; color: #0B3B38; opacity: 0.8; }
+    h2, h3 { color: #0E7C72 !important; }
     [data-testid="stMetric"] {
         background: #FFFFFF;
-        border: 1px solid #9FD3D6;
-        border-left: 6px solid #0B8793;
+        border: 1px solid #BFF3EE;
+        border-left: 6px solid #40E0D0;
         border-radius: 10px;
         padding: 12px 16px;
+        box-shadow: 0 1px 4px rgba(64, 224, 208, 0.25);
     }
     .stTabs [data-baseweb="tab-list"] { gap: 6px; }
     .stTabs [aria-selected="true"] {
-        background: #CDE9EA;
+        background: #E8FBF9;
         border-radius: 8px 8px 0 0;
+        border-bottom: 3px solid #40E0D0;
     }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-st.title("📦 Lager & Beställning")
-
 NONE = "(ingen)"
 SUP_COLS = ["id", "name", "email", "website", "username", "password"]
-TEAL = colors.HexColor("#0B8793")
-TEAL_LIGHT = colors.HexColor("#E3F2F2")
+TEAL = colors.HexColor("#40E0D0")
+TEAL_LIGHT = colors.HexColor("#E8FBF9")
+TEAL_DARK = colors.HexColor("#0B3B38")
+
+local_now = datetime.now(ZoneInfo("Europe/Stockholm")).strftime("%Y-%m-%d %H:%M")
+st.markdown(
+    f'<div class="banner"><h1>📦 Lager & Beställning</h1>'
+    f"<p>Intern produkt- och beställningsöversikt · uppdaterad {local_now}</p></div>",
+    unsafe_allow_html=True,
+)
 
 
 def show_error(where, e):
@@ -76,6 +94,24 @@ def norm_url(u):
     return u if u.startswith(("http://", "https://")) else "https://" + u
 
 
+STATUS_COLORS = {
+    "OK": "background-color: #DDF7F3",
+    "Beställ snart": "background-color: #FFF1C2",
+    "Slut": "background-color: #FAD4D0",
+    "Beställd": "background-color: #D6E6FA",
+}
+
+
+def color_status(v):
+    return STATUS_COLORS.get(v, "")
+
+
+def style_status(df):
+    sty = df.style
+    fn = getattr(sty, "map", None) or sty.applymap
+    return fn(color_status, subset=["Status"])
+
+
 try:
     supabase = create_client(
         st.secrets["supabase"]["url"], st.secrets["supabase"]["anon_key"]
@@ -101,11 +137,25 @@ try:
 except Exception as e:
     show_error("hämta data", e)
 
+try:
+    hist_rows = (
+        supabase.table("stock_history")
+        .select("product_id, previous_quantity, new_quantity, change_quantity, "
+                "reason, created_at")
+        .order("created_at", desc=True)
+        .limit(8)
+        .execute()
+        .data
+    )
+except Exception:
+    hist_rows = None
+
 suppliers = pd.DataFrame(sup_rows, columns=SUP_COLS)
 id_to_name = {py(r["id"]): r["name"] for r in sup_rows}
 sup_email = {py(r["id"]): clean(r.get("email")) for r in sup_rows}
 name_to_id = {v: k for k, v in id_to_name.items()}
 sup_options = [NONE] + list(id_to_name.values())
+prod_by_id = {py(r["id"]): r for r in prod_rows}
 
 products = pd.DataFrame(
     prod_rows,
@@ -233,10 +283,47 @@ with tab1:
     if products.empty:
         st.info("Inga produkter ännu. Lägg till den första under fliken Produkter.")
     else:
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Produkter", len(products))
-        c2.metric("Behöver beställas", int((products["Status"] == "Beställ snart").sum()))
-        c3.metric("Beställda", int((products["Status"] == "Beställd").sum()))
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Produkter", len(products))
+        m2.metric("Behöver beställas", int((products["Status"] == "Beställ snart").sum()))
+        m3.metric("Slut", int((products["Status"] == "Slut").sum()))
+        m4.metric("Beställda", int((products["Status"] == "Beställd").sum()))
+
+        left, right = st.columns(2)
+        with left:
+            st.subheader("🛒 Att beställa nu")
+            todo = products[products["Status"].isin(["Beställ snart", "Slut"])]
+            if todo.empty:
+                st.success("Allt ser bra ut, inget behöver beställas.")
+            else:
+                todo_view = todo.sort_values(["Leverantör", "article_number"])[
+                    ["article_number", "name", "Leverantör", "stock_quantity", "Status"]
+                ].rename(columns={"article_number": "Artikelnummer", "name": "Produkt",
+                                  "stock_quantity": "Lager"})
+                st.dataframe(style_status(todo_view), use_container_width=True,
+                             hide_index=True)
+        with right:
+            st.subheader("🕒 Senaste lagerändringar")
+            if hist_rows is None:
+                st.caption("Historiken kunde inte hämtas.")
+            elif not hist_rows:
+                st.caption("Inga lagerändringar ännu.")
+            else:
+                rows = []
+                for h in hist_rows:
+                    p = prod_by_id.get(py(h["product_id"]))
+                    rows.append({
+                        "Tid": str(h.get("created_at") or "")[:16].replace("T", " "),
+                        "Produkt": (f"{p['article_number']} {p['name']}" if p else "(arkiverad)"),
+                        "Före": h.get("previous_quantity"),
+                        "Efter": h.get("new_quantity"),
+                        "Orsak": h.get("reason"),
+                    })
+                st.dataframe(pd.DataFrame(rows), use_container_width=True,
+                             hide_index=True)
+
+        st.divider()
+        st.subheader("Alla produkter")
         search = st.text_input("Sök", placeholder="Artikelnummer, produkt eller leverantör")
         view = products
         if search:
@@ -248,15 +335,16 @@ with tab1:
             view = products[mask]
         view = view.reset_index(drop=True)
         st.caption("Klicka på en rad (rutan till vänster) för att se leverantörens sida.")
+        ov = view[["article_number", "name", "Leverantör", "stock_quantity",
+                   "reorder_point", "seasonal_demand_v48_v3", "Status", "Mailas till"]].rename(
+            columns={
+                "article_number": "Artikelnummer", "name": "Produkt",
+                "stock_quantity": "Lager", "reorder_point": "Beställningspunkt",
+                "seasonal_demand_v48_v3": "Behov v48–v3",
+            }
+        )
         event = st.dataframe(
-            view[["article_number", "name", "Leverantör", "stock_quantity",
-                  "reorder_point", "seasonal_demand_v48_v3", "Status", "Mailas till"]].rename(
-                columns={
-                    "article_number": "Artikelnummer", "name": "Produkt",
-                    "stock_quantity": "Lager", "reorder_point": "Beställningspunkt",
-                    "seasonal_demand_v48_v3": "Behov v48–v3",
-                }
-            ),
+            style_status(ov),
             use_container_width=True,
             hide_index=True,
             on_select="rerun",
@@ -288,7 +376,7 @@ with tab2:
             }
         )
         ev = st.dataframe(
-            shown,
+            style_status(shown),
             use_container_width=True,
             hide_index=True,
             on_select="rerun",
@@ -505,7 +593,7 @@ with tab4:
             styles = getSampleStyleSheet()
             story = [
                 Paragraph("Inventeringslista", styles["Title"]),
-                Paragraph(f"Utskriven {datetime.now().strftime('%Y-%m-%d %H:%M')}   "
+                Paragraph(f"Utskriven {datetime.now(ZoneInfo('Europe/Stockholm')).strftime('%Y-%m-%d %H:%M')}   "
                           "Inventerad av: ____________________", styles["Normal"]),
                 Spacer(1, 6*mm),
             ]
@@ -530,7 +618,7 @@ with tab4:
             t.setStyle(TableStyle([
                 ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
                 ("BACKGROUND", (0, 0), (-1, 0), TEAL),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("TEXTCOLOR", (0, 0), (-1, 0), TEAL_DARK),
                 ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
                 ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, TEAL_LIGHT]),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
